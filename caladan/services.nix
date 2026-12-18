@@ -1,75 +1,11 @@
 { lib, pkgs, domain, config, ... }:
-let
-  romm' = pkgs.romm.overrideAttrs (final: {
-    installPhase = ''
-      runHook preInstall
-
-      mkdir -p $out/share/romm
-      cp -r backend $out/share/romm/backend
-      ln -s ${final.passthru.frontend} $out/share/romm/frontend
-      # njs handler for the internal /decode endpoint of upstream's nginx setup
-      cp docker/nginx/js/decode.js $out/share/romm/decode.js
-
-      wrap() {
-        makeWrapper "$1" "$out/bin/$2" \
-          --chdir $out/share/romm/backend \
-          --set PYTHONPATH $out/share/romm/backend \
-          --prefix PATH : ${lib.makeBinPath [ pkgs.p7zip ]} \
-          "''${@:3}"
-      }
-
-      wrap ${final.passthru.pythonEnv}/bin/alembic romm-migrate --add-flags "upgrade head"
-
-      wrap ${final.passthru.pythonEnv}/bin/python romm-startup --add-flags "startup.py"
-
-      # forwarded-allow-ips is left to gunicorn's FORWARDED_ALLOW_IPS handling
-      # (default 127.0.0.1) rather than upstream's container-only "*".
-      wrap ${final.passthru.pythonEnv}/bin/gunicorn romm --add-flags "main:app" \
-        --set-default ROMM_HOST 127.0.0.1 \
-        --set-default ROMM_PORT 8080 \
-        --run 'export GUNICORN_CMD_ARGS="--bind=''${ROMM_HOST}:''${ROMM_PORT} --worker-class uvicorn_worker.UvicornWorker --workers ''${WEB_SERVER_CONCURRENCY:-''${WEB_CONCURRENCY:-2}} --timeout ''${WEB_SERVER_TIMEOUT:-300} ''${GUNICORN_CMD_ARGS:-}"'
-
-      # The RQ processes follow upstream's docker/init_scripts/init, whose
-      # worker layout changes between releases; compare it when updating.
-      # --with-scheduler releases delayed jobs, such as the watcher's rescans.
-      rqWorker() {
-        wrap ${final.passthru.pythonEnv}/bin/rq "$1" \
-          --add-flags "worker --path $out/share/romm/backend --worker-class handler.rq_worker.$2" \
-          --add-flags "--connection-class handler.redis_handler.RomMRedis --with-scheduler" \
-          --add-flags '--results-ttl "''${TASK_RESULT_TTL:-86400}" --logging_level "''${LOGLEVEL:-INFO}"' \
-          --add-flags "''${*:3}"
-      }
-
-      rqWorker romm-worker RomMWorker high default low
-      # RomM refuses to queue a scan unless a worker listens on `scans`.
-      rqWorker romm-scan-worker RomMWorker scans
-      rqWorker romm-streaming-worker PreloadingWorker streaming
-
-      # Runs the periodic tasks registered by tasks/cron_config.py.
-      wrap ${final.passthru.pythonEnv}/bin/rq romm-scheduler \
-        --add-flags "cron --path $out/share/romm/backend --connection-class handler.redis_handler.RomMRedis" \
-        --add-flags '--logging-level "''${LOGLEVEL:-INFO}" tasks.cron_config'
-
-      cat > $out/bin/romm-watcher <<EOF
-      #!${pkgs.runtimeShell}
-      export PYTHONPATH="$out/share/romm/backend"
-      export PATH="${lib.makeBinPath [ pkgs.p7zip ]}:\$PATH"
-      cd "$out/share/romm/backend"
-      exec ${final.passthru.pythonEnv}/bin/watchfiles --target-type command \
-        "${final.passthru.pythonEnv}/bin/python watcher.py" "\''${1:-\''${ROMM_BASE_PATH:-/var/lib/romm}/library}"
-      EOF
-      chmod +x $out/bin/romm-watcher
-
-      runHook postInstall
-    '';
-  });
-in {
+{
   imports = [
     ./paperless.nix
     ./linkwarden.nix
     ./cloud.nix
     ./home-assistant.nix
-    ./penpot.nix
+    #./penpot.nix
   ];
 
   services.netbird.enable = true;
@@ -132,7 +68,6 @@ in {
   services.romm = {
     enable = true;
     port = 11100;
-    package = romm';
     dataDir = "/data/romm";
     database.createLocally = false;
     nginx.virtualHost = "romm.caladan.${domain}";
@@ -142,9 +77,9 @@ in {
       OIDC_ENABLED = "true";
       OIDC_PROVIDER = "Authentik";
       OIDC_CLAIM_ROLES = "groups";
-      OIDC_CLAIM_VIEWER = "partner";
       OIDC_USERNAME_ATTRIBUTE = "preferred_username";
       OIDC_ROLE_ADMIN = "jellyfin-admins";
+      OIDC_ROLE_VIEWER = "family";
       OIDC_SERVER_APPLICATION_URL = "https://authentik.${domain}/application/o/romm";
       OIDC_REDIRECT_URI = "https://romm.caladan.${domain}/api/oauth/openid";
       OIDC_AUTOLOGIN = "true";
@@ -153,28 +88,6 @@ in {
       HASHEOUS_API_ENABLED = "true";
     };
   };
-  # Workaround until https://github.com/NixOS/nixpkgs/pull/594877 is merged
-  systemd.services.romm-scan-worker = {
-    description = "RomM RQ scan worker";
-    wantedBy = [ "multi-user.target" ];
-    after = [ "romm.service" ];
-    requires = [ "romm.service" ];
-    environment = config.systemd.services.romm-worker.environment;
-    serviceConfig = config.systemd.services.romm-worker.serviceConfig // {
-      ExecStart = "${config.services.romm.package}/bin/romm-scan-worker";
-    };
-  };
-  systemd.services.romm-streaming-worker = {
-    description = "RomM RQ streaming worker";
-    wantedBy = [ "multi-user.target" ];
-    after = [ "romm.service" ];
-    requires = [ "romm.service" ];
-    environment = config.systemd.services.romm-worker.environment;
-    serviceConfig = config.systemd.services.romm-worker.serviceConfig // {
-      ExecStart = "${config.services.romm.package}/bin/romm-streaming-worker";
-    };
-  };
-
 
   # Jellyfin
   networking.firewall.interfaces.br0.allowedUDPPorts = [ 1900 7359 ];
@@ -187,7 +100,10 @@ in {
     logDir = "/var/log/jellyfin";
     dataDir = "/data/jellyfin";
   };
-  systemd.services.jellyfin.serviceConfig.LogsDirectory = "jellyfin";
+  systemd.services.jellyfin = {
+    environment.HOME = "/var/cache/jellyfin";
+    serviceConfig.LogsDirectory = "jellyfin";
+  };
   users.users.jellyfin.extraGroups = [ "render" ];
 
   networking.firewall.allowedUDPPorts = [ 53 ];
