@@ -28,7 +28,10 @@
     age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
   };
 
-  hardware.graphics.enable = true;
+  hardware = {
+    graphics.enable = true;
+    amdgpu.opencl.enable = true;
+  };
 
   services.resolved.enable = true;
   networking.nameservers = [ "1.1.1.1#one.one.one.one" "1.0.0.1#one.one.one.one" ];

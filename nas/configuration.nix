@@ -27,6 +27,11 @@
     age.sshKeyPaths = [ "/etc/ssh/ssh_host_ed25519_key" ];
   };
 
+  hardware = {
+    graphics.enable = true;
+    amdgpu.opencl.enable = true;
+  };
+
   users.users.borg = {
     home = "/home/borg";
     createHome = true;

@@ -78,7 +78,10 @@
     logDir = "/var/log/jellyfin";
     dataDir = "/data/jellyfin";
   };
-  systemd.services.jellyfin.serviceConfig.LogsDirectory = "jellyfin";
+  systemd.services.jellyfin = {
+    environment.HOME = "/var/cache/jellyfin";
+    serviceConfig.LogsDirectory = "jellyfin";
+  };
   ingress.jellyfin = {
     subdomain = "jellyfin";
     port = 8096;
